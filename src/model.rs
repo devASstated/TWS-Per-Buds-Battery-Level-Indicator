@@ -1,19 +1,18 @@
-//! Pure data types and Fast Pair Message Stream decoding. No I/O — fully unit-testable.
+//! Fast Pair Message Stream decoding. Pure logic, no I/O.
 
 use serde::Serialize;
 
-/// One battery-bearing component (a single earbud, or the case).
+/// Battery state for one component: an earbud or the case.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Component {
-    /// Charge 0–100, or `None` when the component reports "not present / unknown" (0x7f).
+    /// 0-100, or None when the component reports 0x7f (absent / unknown).
     pub percent: Option<u8>,
-    /// Whether this component is currently charging (top bit of the level byte).
     pub charging: bool,
 }
 
 impl Component {
-    /// Decode one Fast Pair battery byte: bit7 = charging, bits0–6 = level (0x7f = unknown).
     fn from_byte(b: u8) -> Self {
+        // Top bit is the charging flag, low 7 bits are the level.
         let level = b & 0x7f;
         Component {
             percent: if level == 0x7f { None } else { Some(level) },
@@ -22,8 +21,8 @@ impl Component {
     }
 }
 
-/// A decoded battery report. Either a single `overall` value (1-byte payload)
-/// or the per-component `left`/`right`/`case` split (3-byte payload).
+/// A 1-byte payload carries a single `overall` value; a 3-byte payload carries
+/// the left/right/case split.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Default)]
 pub struct BatteryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -36,7 +35,7 @@ pub struct BatteryReport {
     pub overall: Option<Component>,
 }
 
-/// What the sink consumes. Serializes to e.g. `{"connected":true,"battery":{...}}`.
+/// Serialized to the sink, e.g. {"connected":true,"battery":{...}}.
 #[derive(Debug, Clone, Serialize)]
 pub struct DeviceState {
     pub connected: bool,
@@ -53,7 +52,7 @@ impl DeviceState {
     }
 }
 
-/// A raw Fast Pair Message Stream frame: `[group][code][len_hi][len_lo][payload...]`.
+/// One Message Stream frame: group, code, 16-bit big-endian length, payload.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Frame {
     pub group: u8,
@@ -61,9 +60,8 @@ pub struct Frame {
     pub payload: Vec<u8>,
 }
 
-/// Try to pull one complete frame off the front of `buf`.
-/// Returns the frame and the number of bytes it occupied, or `None` if `buf`
-/// does not yet hold a full frame (caller should read more and retry).
+/// Pull one frame off the front of `buf`, returning it and its length in bytes.
+/// None means `buf` doesn't hold a complete frame yet.
 pub fn try_parse_frame(buf: &[u8]) -> Option<(Frame, usize)> {
     if buf.len() < 4 {
         return None;
@@ -75,14 +73,10 @@ pub fn try_parse_frame(buf: &[u8]) -> Option<(Frame, usize)> {
     if buf.len() < total {
         return None;
     }
-    Some((
-        Frame { group, code, payload: buf[4..total].to_vec() },
-        total,
-    ))
+    Some((Frame { group, code, payload: buf[4..total].to_vec() }, total))
 }
 
-/// Interpret a frame as a battery report, if it is one.
-/// Fast Pair: DeviceInformationEvent group (3), BatteryUpdated code (3).
+/// Battery lives in group 3, code 3. Anything else is some other event.
 pub fn battery_from_frame(frame: &Frame) -> Option<BatteryReport> {
     if frame.group != 3 || frame.code != 3 {
         return None;
@@ -115,7 +109,6 @@ mod tests {
 
     #[test]
     fn parses_three_byte_battery_frame() {
-        // group=3 code=3 len=3 payload=[90,90,0x7f]
         let raw = [3u8, 3, 0x00, 0x03, 90, 90, 0x7f];
         let (frame, used) = try_parse_frame(&raw).unwrap();
         assert_eq!(used, 7);
