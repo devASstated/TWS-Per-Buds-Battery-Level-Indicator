@@ -1,19 +1,28 @@
 //! RFCOMM connection and frame reading. The only module that touches Bluetooth.
 
 use crate::model::{self, BatteryReport, DeviceState};
-use bluer::rfcomm::{SocketAddr, Stream};
-use bluer::{Adapter, Address, Uuid};
+use bluer::rfcomm::{Profile, ProfileHandle, Role};
+use bluer::{Adapter, Address, Session, Uuid};
 use futures_util::StreamExt;
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
+use tokio::time::timeout;
 
-/// Fast Pair Message Stream RFCOMM service UUID. More specific than the general
-/// Fast Pair UUID (0xFE2C), so it matches earbuds but not Fast Pair keyboards/mice.
 const FASTPAIR_MESSAGE_STREAM: &str = "df21fe2c-2515-4fdb-8886-f12c4d67927c";
+// How long to wait for BlueZ to hand us the stream after we trigger the connect.
+const TRIGGER_WAIT: Duration = Duration::from_secs(6);
+
+fn fastpair_uuid() -> Uuid {
+    FASTPAIR_MESSAGE_STREAM.parse().expect("valid UUID literal")
+}
 
 /// Connected devices advertising the Message Stream UUID.
-pub async fn find_fastpair_candidates(adapter: &Adapter, debug: bool) -> bluer::Result<Vec<Address>> {
-    let target: Uuid = FASTPAIR_MESSAGE_STREAM.parse().expect("valid UUID literal");
+pub async fn find_fastpair_candidates(
+    adapter: &Adapter,
+    debug: bool,
+) -> bluer::Result<Vec<Address>> {
+    let target = fastpair_uuid();
     let mut candidates = Vec::new();
 
     for addr in adapter.device_addresses().await? {
@@ -39,7 +48,11 @@ pub async fn find_fastpair_candidates(adapter: &Adapter, debug: bool) -> bluer::
 /// Scans current state first so a device already connected at startup is caught,
 /// then re-scans on every adapter event until one shows up.
 pub async fn wait_for_candidate(adapter: &Adapter, debug: bool) -> bluer::Result<Address> {
-    if let Some(addr) = find_fastpair_candidates(adapter, debug).await?.into_iter().next() {
+    if let Some(addr) = find_fastpair_candidates(adapter, debug)
+        .await?
+        .into_iter()
+        .next()
+    {
         return Ok(addr);
     }
     if debug {
@@ -48,7 +61,11 @@ pub async fn wait_for_candidate(adapter: &Adapter, debug: bool) -> bluer::Result
 
     let mut events = adapter.events().await?;
     while events.next().await.is_some() {
-        if let Some(addr) = find_fastpair_candidates(adapter, debug).await?.into_iter().next() {
+        if let Some(addr) = find_fastpair_candidates(adapter, debug)
+            .await?
+            .into_iter()
+            .next()
+        {
             return Ok(addr);
         }
     }
@@ -61,20 +78,63 @@ pub async fn wait_for_candidate(adapter: &Adapter, debug: bool) -> bluer::Result
     )))
 }
 
-/// Open the RFCOMM channel, read the Message Stream, and push battery updates to
-/// `tx`. Returns when the connection drops; the supervisor handles reconnecting.
-pub async fn run(addr: Address, channel: u8, tx: watch::Sender<DeviceState>, debug: bool) -> std::io::Result<()> {
-    let sa = SocketAddr::new(addr, channel);
-    if debug {
-        eprintln!("[source] connecting to {addr} channel {channel}");
-    }
-    let mut stream = Stream::connect(sa).await?;
-    if debug {
-        eprintln!("[source] connected");
+/// Register a client profile for the Fast Pair Message Stream. BlueZ resolves
+/// the RFCOMM channel from the device's SDP records when we trigger a connect,
+/// so this works for any Fast Pair device regardless of which channel it uses.
+pub async fn register_profile(session: &Session) -> bluer::Result<ProfileHandle> {
+    let profile = Profile {
+        uuid: fastpair_uuid(),
+        role: Some(Role::Client),
+        require_authentication: Some(false),
+        require_authorization: Some(false),
+        auto_connect: Some(false),
+        ..Default::default()
+    };
+    session.register_profile(profile).await
+}
+
+/// Trigger BlueZ to connect the message stream for `addr`, accept the brokered
+/// connection off `handle`, and read battery frames into `tx` until the device
+/// disconnects. The supervisor handles waiting for the next connection.
+pub async fn run(
+    adapter: &Adapter,
+    handle: &mut ProfileHandle,
+    addr: Address,
+    tx: &watch::Sender<DeviceState>,
+    debug: bool,
+) -> bluer::Result<()> {
+    // connect_profile reliably reports br-connection-refused even when it works
+    // — BlueZ still brokers the stream to our handle. Log and ignore.
+    let dev = adapter.device(addr)?;
+    if let Err(e) = dev.connect_profile(&fastpair_uuid()).await {
+        if debug {
+            eprintln!("[source] connect_profile (ignored): {e}");
+        }
     }
 
-    // Frames don't line up with reads: one read may hold several or half of one,
-    // so accumulate and parse whatever complete frames are available.
+    // Accept the brokered stream, bounded so a genuinely failed trigger can't
+    // hang the supervisor.
+    let mut stream = match timeout(TRIGGER_WAIT, handle.next()).await {
+        Ok(Some(req)) => {
+            if debug {
+                eprintln!("[source] stream from {}", req.device());
+            }
+            req.accept()?
+        }
+        Ok(None) => {
+            if debug {
+                eprintln!("[source] profile handle closed");
+            }
+            return Ok(());
+        }
+        Err(_) => {
+            if debug {
+                eprintln!("[source] no stream within {TRIGGER_WAIT:?}");
+            }
+            return Ok(());
+        }
+    };
+
     let mut buf: Vec<u8> = Vec::with_capacity(512);
     let mut chunk = [0u8; 256];
     let mut latest = BatteryReport::default();
@@ -89,12 +149,12 @@ pub async fn run(addr: Address, channel: u8, tx: watch::Sender<DeviceState>, deb
                 let _ = tx.send(DeviceState::disconnected());
                 return Ok(());
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(e.into()),
         };
         if n == 0 {
             let _ = tx.send(DeviceState::disconnected());
             if debug {
-                eprintln!("[source] stream closed");
+                eprintln!("[source] stream closed (EOF)");
             }
             return Ok(());
         }
@@ -102,11 +162,12 @@ pub async fn run(addr: Address, channel: u8, tx: watch::Sender<DeviceState>, deb
 
         while let Some((frame, used)) = model::try_parse_frame(&buf) {
             if debug {
-                eprintln!("[source] frame group={} code={} payload={:02x?}", frame.group, frame.code, frame.payload);
+                eprintln!(
+                    "[source] frame group={} code={} payload={:02x?}",
+                    frame.group, frame.code, frame.payload
+                );
             }
             if let Some(report) = model::battery_from_frame(&frame) {
-                // Keep the overall and per-bud values independent so a single-byte
-                // update doesn't wipe a left/right/case split we already have.
                 if report.left.is_some() {
                     latest.left = report.left;
                     latest.right = report.right;
